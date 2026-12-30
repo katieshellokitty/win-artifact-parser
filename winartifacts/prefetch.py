@@ -16,11 +16,10 @@ References: the forensics.wiki "Windows Prefetch File Format" page and
 Joachim Metz's libscca format documentation.
 """
 
-import ctypes
 import struct
-import sys
 from pathlib import Path
 
+from . import xpress
 from .lnk import filetime_to_iso
 
 SIGNATURE = b"SCCA"
@@ -32,7 +31,7 @@ LAST_RUN_SLOTS = {17: 1, 23: 1, 26: 8, 30: 8, 31: 8}
 RUN_COUNT_OFFSET = {17: 0x90, 23: 0x98, 26: 0xD0}  # versions 30/31 vary, see below
 VOLUME_ENTRY_SIZE = {17: 40, 23: 104, 26: 104, 30: 96, 31: 96}
 
-COMPRESSION_FORMAT_XPRESS_HUFF = 4
+MAX_UNCOMPRESSED_SIZE = 64 * 1024 * 1024  # real files are well under this
 
 
 class PrefetchParseError(ValueError):
@@ -44,43 +43,18 @@ def decompress_mam(data):
 
     Compressed files start with "MAM" plus a flags byte, then the
     uncompressed size. If the flags byte has 0x80 set, a CRC32 checksum
-    follows. The body is Xpress Huffman, decompressed with ntdll's
-    RtlDecompressBufferEx, so this step needs Windows 8 or later.
+    follows. The body is Xpress Huffman (see xpress.py).
     """
     if data[:3] != b"MAM":
         return data
-    flags = data[3]
-    uncompressed_size = struct.unpack_from("<I", data, 4)[0]
-    body = data[12:] if flags & 0x80 else data[8:]
-
-    if sys.platform != "win32":
-        raise PrefetchParseError(
-            "compressed (Windows 10/11) Prefetch files can only be decompressed "
-            "on Windows; run the tool there or decompress the files first")
-
-    ntdll = ctypes.WinDLL("ntdll")
-    ntdll.RtlGetCompressionWorkSpaceSize.restype = ctypes.c_long
-    ntdll.RtlDecompressBufferEx.restype = ctypes.c_long
-
-    workspace_size = ctypes.c_ulong()
-    fragment_size = ctypes.c_ulong()
-    status = ntdll.RtlGetCompressionWorkSpaceSize(
-        ctypes.c_ushort(COMPRESSION_FORMAT_XPRESS_HUFF),
-        ctypes.byref(workspace_size), ctypes.byref(fragment_size))
-    if status != 0:
-        raise PrefetchParseError(f"RtlGetCompressionWorkSpaceSize failed (0x{status & 0xFFFFFFFF:08X})")
-
-    workspace = ctypes.create_string_buffer(workspace_size.value)
-    output = ctypes.create_string_buffer(uncompressed_size)
-    final_size = ctypes.c_ulong()
-    status = ntdll.RtlDecompressBufferEx(
-        ctypes.c_ushort(COMPRESSION_FORMAT_XPRESS_HUFF),
-        output, ctypes.c_ulong(uncompressed_size),
-        ctypes.c_char_p(body), ctypes.c_ulong(len(body)),
-        ctypes.byref(final_size), workspace)
-    if status != 0:
-        raise PrefetchParseError(f"decompression failed (NTSTATUS 0x{status & 0xFFFFFFFF:08X})")
-    return output.raw[:final_size.value]
+    size = struct.unpack_from("<I", data, 4)[0]
+    if size > MAX_UNCOMPRESSED_SIZE:
+        raise PrefetchParseError(f"implausible uncompressed size ({size} bytes)")
+    body = data[12:] if data[3] & 0x80 else data[8:]
+    try:
+        return xpress.decompress(body, size)
+    except xpress.XpressError as exc:
+        raise PrefetchParseError(f"decompression failed ({exc})") from exc
 
 
 def _u32(data, offset):
@@ -170,6 +144,10 @@ def parse_prefetch(path):
     data = Path(path).read_bytes()
     try:
         return _parse(data, str(path))
+    except PrefetchParseError as exc:
+        if str(path) in str(exc):
+            raise
+        raise PrefetchParseError(f"{path}: {exc}") from exc
     except struct.error as exc:
         raise PrefetchParseError(f"{path}: truncated or malformed ({exc})") from exc
 

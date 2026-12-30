@@ -1,6 +1,6 @@
-"""Build synthetic registry hives for testing, following the regf format.
+"""Build synthetic registry hives and transaction logs for testing.
 
-Regenerate the sample with:
+Regenerate the samples with:
     python -m tests.build_hive samples/
 """
 
@@ -10,9 +10,10 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from winartifacts import registry
-from tests.build_lnk import to_filetime
+from winartifacts import hivelog, registry
+from tests.build_lnk import file_item, root_item, to_filetime, volume_item
 
+REG_SZ = 1
 REG_BINARY = 3
 REG_DWORD = 4
 EXECUTABLE_GUID = "{CEBFF5CD-ACE2-4F4F-9178-9926F41749EA}"
@@ -52,6 +53,9 @@ class HiveWriter:
         return self.alloc(payload)
 
     def key(self, spec, root=False):
+        name = spec["name"].encode("latin-1")
+        # Windows never moves the root key, so reserve its cell before anything else
+        reserved = self.alloc(b"\x00" * (76 + len(name))) if root else None
         value_offsets = [self.value(*v) for v in spec["values"]]
         value_list = (self.alloc(b"".join(struct.pack("<I", o) for o in value_offsets))
                       if value_offsets else registry.NO_LIST)
@@ -59,13 +63,15 @@ class HiveWriter:
         subkey_list = (self.alloc(b"lf" + struct.pack("<H", len(subkey_offsets)) + b"".join(
             struct.pack("<I4s", o, b"\x00" * 4) for o in subkey_offsets))
             if subkey_offsets else registry.NO_LIST)
-        name = spec["name"].encode("latin-1")
         flags = registry.KEY_COMP_NAME | (0x0C if root else 0)  # root: HIVE_ENTRY | NO_DELETE
         payload = struct.pack(
             "<2sHQ" + "I" * 15 + "HH", b"nk", flags, to_filetime(spec["last_written"]),
             0, 0, len(subkey_offsets), 0, subkey_list, registry.NO_LIST,
             len(value_offsets), value_list, NO_SECURITY, registry.NO_LIST,
             0, 0, 0, 0, 0, len(name), 0) + name
+        if root:
+            self.cells[reserved + 4:reserved + 4 + len(payload)] = payload
+            return reserved
         return self.alloc(payload)
 
     def build(self, root_spec, dirty=False):
@@ -106,6 +112,10 @@ def recentdoc_data(name):
             + (name + ".lnk").encode("latin-1") + b"\x00")
 
 
+def sz(text):
+    return text.encode("utf-16-le") + b"\x00\x00"
+
+
 def mru(*indexes):
     return ("MRUListEx", REG_BINARY,
             b"".join(struct.pack("<I", i) for i in indexes) + b"\xff\xff\xff\xff")
@@ -140,9 +150,27 @@ def sample_tree(extra_values=()):
             last_written=datetime(2026, 9, 4, 22, 9, 31, tzinfo=utc)),
     ], last_written=datetime(2026, 9, 5, 18, 30, 27, tzinfo=utc))
 
-    explorer = key("Explorer", subkeys=[userassist_key, recentdocs_key])
+    runmru_key = key("RunMRU", values=[
+        ("MRUList", REG_SZ, sz("ba")),
+        ("a", REG_SZ, sz("notepad\\1")),
+        ("b", REG_SZ, sz("cmd\\1")),
+    ], last_written=datetime(2026, 9, 4, 22, 9, 50, tzinfo=utc))
+    typedpaths_key = key("TypedPaths", values=[
+        ("url1", REG_SZ, sz("E:\\tools")),
+        ("url2", REG_SZ, sz("C:\\Users\\student\\Documents")),
+    ], last_written=datetime(2026, 9, 4, 22, 9, 30, tzinfo=utc))
+    browsed = datetime(2026, 9, 4, 22, 9, 31, tzinfo=utc)
+    end = b"\x00\x00"
+    bagmru_key = key("BagMRU", values=[mru(0), ("0", REG_BINARY, root_item() + end)], subkeys=[
+        key("0", values=[mru(0), ("0", REG_BINARY, volume_item("E:\\") + end)], subkeys=[
+            key("0", values=[mru(0), ("0", REG_BINARY, file_item(
+                "tools", datetime(2026, 9, 4, 22, 10, 4, tzinfo=utc), folder=True) + end)],
+                last_written=browsed)], last_written=browsed)], last_written=browsed)
+
+    explorer = key("Explorer", subkeys=[userassist_key, recentdocs_key, runmru_key, typedpaths_key])
     path_down = key("Software", subkeys=[key("Microsoft", subkeys=[key("Windows", subkeys=[
-        key("CurrentVersion", subkeys=[explorer])])])])
+        key("CurrentVersion", subkeys=[explorer]),
+        key("Shell", subkeys=[bagmru_key])])])])
     return key("ROOT", subkeys=[path_down, key("Console", values=[
         ("QuickEdit", REG_DWORD, struct.pack("<I", 1))])])
 
@@ -151,8 +179,53 @@ def build_hive(dirty=False, extra_values=()):
     return HiveWriter().build(sample_tree(extra_values), dirty=dirty)
 
 
+def build_system_hive(windows7=False):
+    """A SYSTEM hive with one USB drive that has a serial number and one without."""
+    utc = timezone.utc
+
+    def dates(**times):
+        keys = []
+        for label, when in times.items():
+            number, data = registry.USB_DATES[label], struct.pack("<Q", to_filetime(when))
+            if windows7:
+                keys.append(key(f"{number:08X}", subkeys=[
+                    key("00000000", values=[("Data", REG_BINARY, data)])]))
+            else:
+                keys.append(key(f"{number:04X}", values=[("", REG_BINARY, data)]))
+        return [key("Properties", subkeys=[key(registry.USB_DATES_GUID.lower(), subkeys=keys)])]
+
+    usbstor = key("USBSTOR", subkeys=[
+        key("Disk&Ven_Kingston&Prod_DataTraveler_3.0&Rev_PMAP", subkeys=[
+            key("60A44C413C5FE2A0&0", values=[
+                ("FriendlyName", REG_SZ, sz("Kingston DataTraveler 3.0 USB Device"))],
+                subkeys=dates(first_install=datetime(2026, 9, 4, 22, 8, 55, tzinfo=utc),
+                              last_connected=datetime(2026, 9, 4, 22, 8, 55, tzinfo=utc),
+                              last_removed=datetime(2026, 9, 4, 22, 14, 20, tzinfo=utc)))]),
+        key("Disk&Ven_Generic&Prod_Flash_Disk&Rev_8.07", subkeys=[key("6&1f3b2c4d&0")]),
+    ])
+    return HiveWriter().build(key("ROOT", subkeys=[
+        key("Select", values=[("Current", REG_DWORD, struct.pack("<I", 1))]),
+        key("ControlSet001", subkeys=[key("Enum", subkeys=[usbstor])])]))
+
+
+def build_log(old, new, sequence, page_size=512):
+    """A transaction log whose single entry turns hive `old` into `new`."""
+    start = hivelog.BASE_BLOCK_SIZE
+    old_body, new_body = old[start:].ljust(len(new) - start, b"\x00"), new[start:]
+    changed = [o for o in range(0, len(new_body), page_size)
+               if old_body[o:o + page_size] != new_body[o:o + page_size]]
+    body = b"".join(struct.pack("<II", o, page_size) for o in changed)
+    body += b"".join(new_body[o:o + page_size] for o in changed)
+    size = (hivelog.ENTRY_HEADER_SIZE + len(body) + 511) // 512 * 512
+    body = body.ljust(size - hivelog.ENTRY_HEADER_SIZE, b"\x00")
+    header = struct.pack("<4s5IQ", b"HvLE", size, 0, sequence, len(new_body), len(changed),
+                         hivelog.marvin32(body))
+    return old[:hivelog.LOG_HEADER_SIZE] + header + struct.pack("<Q", hivelog.marvin32(header)) + body
+
+
 if __name__ == "__main__":
     out_dir = Path(sys.argv[1] if len(sys.argv) > 1 else "samples")
     out_dir.mkdir(exist_ok=True)
     (out_dir / "NTUSER_SYNTHETIC.DAT").write_bytes(build_hive())
+    (out_dir / "SYSTEM").write_bytes(build_system_hive())
     print(f"Wrote samples to {out_dir}/")

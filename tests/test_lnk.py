@@ -31,6 +31,19 @@ class TestLnkParser(unittest.TestCase):
     def test_machine_id_from_tracker_block(self):
         self.assertEqual(parse_bytes(build_lnk())["machine_id"], "desktop-lab01")
 
+    def test_droid_ids_and_mac(self):
+        result = parse_bytes(build_lnk())
+        self.assertEqual(result["droid_file_id"], "a1b2c3d4-9f10-11f1-8a2b-02005e10a001")
+        self.assertEqual(result["droid_mac"], "02:00:5E:10:A0:01")
+
+    def test_shell_path_and_mft_entry(self):
+        result = parse_bytes(build_lnk())
+        self.assertEqual(result["shell_path"], "This PC\\" + result["local_path"])
+        self.assertEqual(result["mft_entry"], 48213)
+
+    def test_attribute_names(self):
+        self.assertEqual(lnk.attribute_names(0x21), "READONLY, ARCHIVE")
+
     def test_string_data_unicode_and_ansi(self):
         for unicode in (True, False):
             result = parse_bytes(build_lnk(arguments="--silent", unicode=unicode))
@@ -47,6 +60,11 @@ class TestLnkParser(unittest.TestCase):
     def test_rejects_truncated_file(self):
         with self.assertRaises(lnk.LnkParseError):
             parse_bytes(build_lnk()[:90])
+
+    def test_cut_off_tracker_block_does_not_crash(self):
+        result = parse_bytes(build_lnk()[:-40])
+        self.assertIsNone(result["machine_id"])
+        self.assertEqual(result["drive_serial"], "1A2B-3C4D")
 
     def test_timeline_records(self):
         records = lnk.to_timeline_records(parse_bytes(build_lnk()))

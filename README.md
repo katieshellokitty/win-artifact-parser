@@ -6,9 +6,12 @@ format specifications with **no third-party dependencies**.
 
 | Artifact | Status | What it shows an investigator |
 |---|---|---|
-| LNK (shortcut) files | ✅ v0.1 | Files a user opened, where they lived, which drive, which machine |
-| Prefetch | ✅ v0.2 | Programs that ran, how often, when, and from which volume |
-| Registry (UserAssist, RecentDocs) | 🚧 In progress | Programs launched through Explorer, and files and folders recently opened |
+| LNK (shortcut) files | ✅ | Files a user opened, where they lived, which drive, which machine |
+| Prefetch | ✅ | Programs that ran, how often, when, and from which volume |
+| UserAssist, RecentDocs | ✅ | Programs launched through Explorer, and files and folders recently opened |
+| ShellBags | ✅ | Folders the user browsed, even after they were deleted or the drive was removed |
+| RunMRU, TypedPaths | ✅ | Commands typed in the Run box and paths typed in Explorer |
+| USB storage history | ✅ | Which USB drives were connected, and when |
 
 ## Why LNK files matter
 
@@ -37,9 +40,14 @@ python -m winartifacts prefetch C:\Windows\Prefetch --timeline -f csv -o prefetc
 ```
 
 ```bash
-# Registry: UserAssist and RecentDocs from an NTUSER.DAT hive
+# Registry: NTUSER.DAT, UsrClass.dat (ShellBags) or SYSTEM (USB history)
 python -m winartifacts registry NTUSER.DAT --timeline
+
+# Everything in a folder, merged into one timeline you can open in a browser
+python -m winartifacts all samples/ -f html -o timeline.html
 ```
+
+`-f` accepts `text`, `csv`, `json` or `html`.
 
 Reading `C:\Windows\Prefetch` on a live system needs an administrator
 terminal. For casework, run it against a copy exported from a disk image.
@@ -99,9 +107,9 @@ Reading the two artifacts together: the volume serial `5E77-A001` matches the
 matches the shortcut's access time to the second. One artifact shows the file
 was opened, the other confirms the program ran, three times.
 
-## Why UserAssist and RecentDocs matter
+## Why the Registry matters
 
-Both live in each user's `NTUSER.DAT` hive, so they tie activity to a
+UserAssist and RecentDocs both live in each user's `NTUSER.DAT` hive, so they tie activity to a
 specific account rather than to the machine.
 
 - **UserAssist** records programs and shortcuts launched through Explorer
@@ -111,15 +119,26 @@ specific account rather than to the machine.
 - **RecentDocs** lists files and folders the user opened, overall and per
   extension, in most-recent-first order. Only the most recent entry in each
   list has a reliable time: the key's last-written timestamp.
+- **RunMRU** and **TypedPaths** hold text the user typed by hand, which is
+  strong evidence of intent. The same timestamp rule applies.
+- **ShellBags** record folders opened in Explorer, including on USB drives and
+  network shares. Most are in `UsrClass.dat`.
+- **USB history** comes from the `SYSTEM` hive. Windows makes up an ID for
+  drives that have no serial number, and the tool marks those
+  (`serial_is_unique` in JSON), because they cannot identify one exact drive.
 
 Together with the other samples, the timeline reads:
 
 ```
-22:09:31  RecentDocs  tools folder opened (on the USB drive)
+22:08:55  USB         Kingston drive connected
+22:09:30  TypedPaths  E:\tools typed in Explorer
+22:09:31  ShellBags   E:\tools browsed
+22:09:50  RunMRU      cmd typed in the Run box
 22:09:52  UserAssist  cmd.exe launched (run count 12)
-22:11:40  UserAssist  E:\tools\payload_tool.exe launched (run count 3, 95 s in focus)
+22:11:40  UserAssist  E:\tools\payload_tool.exe launched (run count 3)
 22:11:40  Prefetch    PAYLOAD_TOOL.EXE executed
 22:11:40  LNK         payload_tool.exe shortcut target accessed
+22:14:20  USB         Kingston drive removed
 ```
 
 Three independent artifacts agree on the same second, which is much harder
@@ -133,13 +152,15 @@ The parser follows [MS-SHLLINK](https://learn.microsoft.com/en-us/openspecs/wind
 
 1. **Header** (76 bytes): validates the size and CLSID, reads the link flags,
    the target's three FILETIME timestamps, and its size.
-2. **LinkTargetIDList**: skipped for now using its length prefix.
+2. **LinkTargetIDList**: the target's path as a list of shell items, with the
+   NTFS MFT entry number when it was recorded.
 3. **LinkInfo**: the volume ID (drive type, serial, label) and the local or
    network path, in ANSI or Unicode.
 4. **StringData**: name, relative path, working directory, arguments, icon,
    in ANSI or UTF-16LE depending on the `IsUnicode` flag.
 5. **ExtraData**: walks the block chain and reads the `TrackerDataBlock`
-   (signature `0xA0000003`) for the machine ID.
+   (signature `0xA0000003`) for the machine ID and the Droid IDs. A version 1
+   Droid file ID also contains a network card's MAC address (`droid_mac`).
 
 Timestamps are converted from Windows FILETIME (100-nanosecond intervals since
 1601-01-01 UTC) to ISO 8601 UTC. A zero FILETIME means "not set" and is
@@ -155,9 +176,8 @@ the filename strings section for loaded files, and the volume information
 section for device paths, serial numbers and creation times.
 
 Windows 10 and 11 compress Prefetch files with Xpress Huffman (a `MAM`
-header). The tool decompresses them through `RtlDecompressBufferEx` in
-Windows' `ntdll`, so **compressed files must be parsed on Windows 8 or
-later**. Uncompressed files parse on any OS. Version 30 also has two layouts,
+header). `xpress.py` decompresses them in plain Python, so they can be parsed
+on **any operating system**. Version 30 also has two layouts,
 told apart by the metrics offset (`0x130` or `0x128`), which moves the run
 count between `0xD0` and `0xC8`.
 
@@ -177,14 +197,19 @@ and 16 bytes on XP. Known folder GUIDs such as
 `C:\Windows\System32`.
 
 A hive whose two sequence numbers differ is **dirty**: its latest changes may
-still be in the `.LOG1`/`.LOG2` transaction logs. The tool warns about this
-but does not replay the logs yet.
+still be in the `.LOG1`/`.LOG2` transaction logs. If the logs are in the same
+folder, `hivelog.py` checks each entry's Marvin32 checksums and applies the
+valid ones to a copy in memory. The evidence files are never changed.
+
+ShellBags and LNK target lists both use shell items, decoded in
+`shellitems.py`.
 
 ### Shared output
 
 Every parser emits the same timeline record shape
 (`timestamp, artifact, event, description, source_file`) so outputs can be
-merged into one timeline.
+merged into one timeline. The HTML report is a single file with no outside
+resources, and every value is escaped because names in evidence are untrusted.
 
 ## Testing
 
@@ -192,9 +217,8 @@ merged into one timeline.
 python -m unittest -v
 ```
 
-Tests run against **synthetic files** built byte by byte in
-`tests/build_lnk.py`, `tests/build_pf.py` and `tests/build_hive.py` (a small
-regf writer), so the repo contains no evidence from a real machine. Regenerate
+Tests run against **synthetic files** built byte by byte by the `tests/build_*.py`
+scripts (including a small regf writer), so the repo contains no evidence from a real machine. Regenerate
 the samples with `python -m tests.build_lnk samples/`,
 `python -m tests.build_pf samples/` and `python -m tests.build_hive samples/`.
 
@@ -215,21 +239,44 @@ Version 31 support was added after this check first failed on real data.
 winartifacts keeps sub-second precision, which shows the two most recent
 runs were 41 ms apart.
 
-To validate the Registry parser on a live system, export your own hive with
-`reg save HKCU hkcu.hiv`, run `python -m winartifacts registry hkcu.hiv`, and
-compare with Registry Explorer or RECmd.
+The other parsers were compared with independent open-source tools on public
+test files, field by field. No differences were found:
+
+| Feature | Compared with | Test data |
+|---|---|---|
+| UserAssist, RecentDocs | regipy | 892 entries from 6 hives |
+| Transaction logs | regipy | 3 hives, identical byte for byte |
+| Machine ID, Droid IDs | LnkParse3 | 927 LNK files |
+| File and folder shell items | libfwsi | 1,742 items |
+| Xpress Huffman | dissect.util | 6 Windows 10 Prefetch files, identical byte for byte |
+
+The hives come from [regipy](https://github.com/mkorman90/regipy), and the LNK
+and Prefetch files from Eric Zimmerman's [Lnk](https://github.com/EricZimmerman/Lnk)
+and [Prefetch](https://github.com/EricZimmerman/Prefetch) projects.
+
+To check it on your own computer, export your hive from an administrator
+terminal with `reg save HKCU hkcu.hiv`, run
+`python -m winartifacts registry hkcu.hiv`, and compare the result with
+Registry Explorer or RECmd.
+
+## Known limits
+
+- Transaction logs from Windows 8 and earlier (`DIRT` format) are not replayed.
+- Some rare shell items are shown as `[unknown item 0x..]` instead of a name.
+- Windows 7 does not store when a USB drive was last connected or removed.
+- USB history covers `USBSTOR` devices, not phones or drives that use UAS.
 
 ## Roadmap
 
-- [ ] Parse the LinkTargetIDList shell items
-- [ ] Decode file attribute flags into names
-- [ ] Extract the Droid volume and file IDs from the TrackerDataBlock
+- [x] Parse the LinkTargetIDList shell items
+- [x] Decode file attribute flags into names
+- [x] Extract the Droid volume and file IDs from the TrackerDataBlock
 - [x] Prefetch parser
-- [ ] Pure-Python Xpress Huffman decompression, so Windows 10/11 Prefetch parses on any OS
-- [ ] Registry parser (UserAssist, RecentDocs), in progress
-- [ ] Replay hive transaction logs (.LOG1/.LOG2) for dirty hives
-- [ ] More Registry artifacts: ShellBags, RunMRU, TypedPaths, USB device history
-- [ ] HTML timeline report
+- [x] Pure-Python Xpress Huffman decompression, so Windows 10/11 Prefetch parses on any OS
+- [x] Registry parser (UserAssist, RecentDocs)
+- [x] Replay hive transaction logs (.LOG1/.LOG2) for dirty hives
+- [x] More Registry artifacts: ShellBags, RunMRU, TypedPaths, USB device history
+- [x] HTML timeline report
 
 ## Disclaimer
 

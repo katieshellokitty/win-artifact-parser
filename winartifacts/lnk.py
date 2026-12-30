@@ -2,8 +2,9 @@
 
 Implements the parts of Microsoft's [MS-SHLLINK] specification that matter
 for forensics: the header timestamps, the target's local or network path,
-the volume it lived on, embedded strings, and the TrackerDataBlock that
-records the NetBIOS name of the machine where the link was created.
+the volume it lived on, embedded strings, the target's shell item list, and
+the TrackerDataBlock that records the NetBIOS name of the machine where the
+link was created along with the target's NTFS object IDs.
 
 Spec: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-shllink/
 """
@@ -12,6 +13,8 @@ import struct
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+from . import shellitems
 
 HEADER_SIZE = 0x4C
 LNK_CLSID = uuid.UUID("00021401-0000-0000-c000-000000000046")
@@ -35,6 +38,14 @@ TRACKER_DATA_SIGNATURE = 0xA0000003
 DRIVE_TYPES = {
     0: "UNKNOWN", 1: "NO_ROOT_DIR", 2: "REMOVABLE", 3: "FIXED",
     4: "REMOTE", 5: "CDROM", 6: "RAMDISK",
+}
+
+# FileAttributesFlags (MS-SHLLINK 2.1.2)
+FILE_ATTRIBUTES = {
+    0x0001: "READONLY", 0x0002: "HIDDEN", 0x0004: "SYSTEM", 0x0010: "DIRECTORY",
+    0x0020: "ARCHIVE", 0x0080: "NORMAL", 0x0100: "TEMPORARY", 0x0200: "SPARSE_FILE",
+    0x0400: "REPARSE_POINT", 0x0800: "COMPRESSED", 0x1000: "OFFLINE",
+    0x2000: "NOT_CONTENT_INDEXED", 0x4000: "ENCRYPTED",
 }
 
 FILETIME_EPOCH = datetime(1601, 1, 1, tzinfo=timezone.utc)
@@ -129,6 +140,32 @@ def _parse_link_info(link_info):
     return result
 
 
+def attribute_names(value):
+    """Turn attribute bits into names, e.g. 0x21 -> "READONLY, ARCHIVE"."""
+    return ", ".join(name for bit, name in FILE_ATTRIBUTES.items() if value & bit)
+
+
+def _parse_tracker(block):
+    """Read the machine name and the target's object IDs.
+
+    The file ID is a GUID made by the NTFS object ID service. A version 1 GUID
+    also contains the time it was generated and a network card's MAC address,
+    which can tie the file to a particular computer.
+    """
+    machine_id = block[16:32].split(b"\x00")[0].decode("ascii", errors="replace")
+    result = {"machine_id": machine_id}
+    volume, file, birth_volume, birth_file = (
+        uuid.UUID(bytes_le=bytes(block[i:i + 16])) for i in range(32, 96, 16))
+    for key, value in (("droid_volume_id", volume), ("droid_file_id", file),
+                       ("birth_droid_volume_id", birth_volume),
+                       ("birth_droid_file_id", birth_file)):
+        if value.int:
+            result[key] = str(value)
+    if file.version == 1:
+        result["droid_mac"] = ":".join(f"{b:02X}" for b in file.node.to_bytes(6, "big"))
+    return result
+
+
 def _parse(data, source):
     if len(data) < HEADER_SIZE or _u32(data, 0) != HEADER_SIZE:
         raise LnkParseError(f"{source}: not a shell link (bad header size)")
@@ -143,6 +180,7 @@ def _parse(data, source):
         "target_modified": filetime_to_iso(_u64(data, 0x2C)),
         "target_size": _u32(data, 0x34),
         "file_attributes": f"0x{_u32(data, 0x18):08X}",
+        "attribute_names": attribute_names(_u32(data, 0x18)),
         "local_path": None,
         "network_path": None,
         "drive_type": None,
@@ -154,12 +192,25 @@ def _parse(data, source):
         "arguments": None,
         "icon_location": None,
         "machine_id": None,
+        "droid_volume_id": None,
+        "droid_file_id": None,
+        "birth_droid_volume_id": None,
+        "birth_droid_file_id": None,
+        "droid_mac": None,
+        "shell_path": None,
+        "mft_entry": None,
+        "shell_items": [],
     }
 
     offset = HEADER_SIZE
     if flags & HAS_TARGET_ID_LIST:
-        # Shell item list; skipped for now (see README roadmap)
-        offset += 2 + _u16(data, offset)
+        size = _u16(data, offset)
+        items = shellitems.parse_item_list(data[offset + 2:offset + 2 + size])
+        if items:
+            result["shell_items"] = items
+            result["shell_path"] = shellitems.join_path(i["name"] for i in items)
+            result["mft_entry"] = items[-1].get("mft_entry")
+        offset += 2 + size
 
     if flags & HAS_LINK_INFO:
         size = _u32(data, offset)
@@ -189,9 +240,9 @@ def _parse(data, source):
         block_size = _u32(data, offset)
         if block_size < 4:
             break
-        if block_size >= 0x60 and _u32(data, offset + 4) == TRACKER_DATA_SIGNATURE:
-            machine_id = data[offset + 16:offset + 32].split(b"\x00")[0]
-            result["machine_id"] = machine_id.decode("ascii", errors="replace")
+        if (block_size >= 0x60 and offset + 0x60 <= len(data)
+                and _u32(data, offset + 4) == TRACKER_DATA_SIGNATURE):
+            result.update(_parse_tracker(data[offset:offset + 0x60]))
         offset += block_size
 
     return result
@@ -206,10 +257,15 @@ def parse_lnk(path):
         raise LnkParseError(f"{path}: truncated or malformed ({exc})") from exc
 
 
+def summary(parsed):
+    """Flat version for CSV and console output, without the nested item list."""
+    return {key: value for key, value in parsed.items() if key != "shell_items"}
+
+
 def target_of(parsed):
     """Best available description of what the link points to."""
     return (parsed["local_path"] or parsed["network_path"]
-            or parsed["relative_path"] or "(unknown target)")
+            or parsed["shell_path"] or parsed["relative_path"] or "(unknown target)")
 
 
 def to_timeline_records(parsed):

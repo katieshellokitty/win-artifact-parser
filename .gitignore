@@ -12,3 +12,7 @@ prefetch.csv
 *_report.json
 *.hiv
 NTUSER.DAT
+*.LOG1
+*.LOG2
+UsrClass.dat
+timeline.html

@@ -1,10 +1,9 @@
-import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 from winartifacts import prefetch
+from tests.build_xpress import compress_literals
 from tests.build_pf import build_pf
 
 
@@ -79,11 +78,16 @@ class TestPrefetchParser(unittest.TestCase):
         with self.assertRaises(prefetch.PrefetchParseError):
             parse_bytes(build_pf()[:0x140])
 
-    def test_compressed_file_needs_windows(self):
-        compressed = b"MAM\x04" + (5000).to_bytes(4, "little") + b"\x00" * 64
-        with mock.patch.object(sys, "platform", "linux"):
-            with self.assertRaisesRegex(prefetch.PrefetchParseError, "only be decompressed on Windows"):
-                parse_bytes(compressed)
+    def test_compressed_file_parses_on_any_os(self):
+        raw = build_pf()
+        packed = b"MAM\x04" + len(raw).to_bytes(4, "little") + compress_literals(raw)
+        plain, unpacked = parse_bytes(raw), parse_bytes(packed)
+        plain.pop("source_file"), unpacked.pop("source_file")
+        self.assertEqual(unpacked, plain)
+
+    def test_rejects_damaged_compressed_file(self):
+        with self.assertRaises(prefetch.PrefetchParseError):
+            parse_bytes(b"MAM\x04" + (5000).to_bytes(4, "little") + b"\x00" * 64)
 
     def test_timeline_records(self):
         records = prefetch.to_timeline_records(parse_bytes(build_pf()))

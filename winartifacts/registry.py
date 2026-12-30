@@ -1,17 +1,23 @@
-"""Parser for Windows Registry hive files, with UserAssist and RecentDocs extraction.
+"""Parser for Windows Registry hive files and the user activity they record.
 
 The hive reader walks the "regf" format directly: a 4 KB base block, then
 hive bins full of cells. Keys are "nk" cells, values are "vk" cells, and
 subkey lists are "lf", "lh", "li" or "ri" cells. Large values (over 16,344
 bytes) are split across "db" big-data cells.
 
-Two user-activity artifacts from NTUSER.DAT are extracted:
+Artifacts extracted:
 
 UserAssist  Programs and shortcuts launched through Explorer (Start menu,
             desktop, taskbar), with run count, focus count, focus time and
             last run time. Value names are ROT13-encoded.
 RecentDocs  Files and folders the user recently opened, per extension, in
             most-recent-first order from the MRUListEx value.
+RunMRU      Commands typed into the Run box (Win+R).
+TypedPaths  Paths typed into the Explorer address bar.
+ShellBags   Folders the user browsed in Explorer. They remain after a folder
+            is deleted or a drive is removed. Found in UsrClass.dat, and in
+            NTUSER.DAT for the desktop and network locations.
+USB         USB storage devices that were connected, from the SYSTEM hive.
 
 Reference: Joachim Metz's libregf "Windows NT Registry File (REGF) format".
 """
@@ -21,6 +27,7 @@ import struct
 import sys
 from pathlib import Path
 
+from . import hivelog, shellitems
 from .lnk import filetime_to_iso
 
 HBIN_START = 0x1000
@@ -31,6 +38,18 @@ NO_LIST = 0xFFFFFFFF
 
 USERASSIST_PATH = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\UserAssist"
 RECENTDOCS_PATH = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\RecentDocs"
+
+RUNMRU_PATH = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\RunMRU"
+TYPEDPATHS_PATH = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\TypedPaths"
+BAGMRU_PATHS = (
+    "Software\\Microsoft\\Windows\\Shell\\BagMRU",  # NTUSER.DAT
+    "Local Settings\\Software\\Microsoft\\Windows\\Shell\\BagMRU",  # UsrClass.dat
+)
+MAX_DEPTH = 64  # stops a damaged hive from sending the reader in circles
+
+# Device property set that holds a USB device's connection times
+USB_DATES_GUID = "{83DA6326-97A6-4088-9453-A1923F573B29}"
+USB_DATES = {"first_install": 0x65, "last_connected": 0x66, "last_removed": 0x67}
 
 USERASSIST_TYPES = {
     "{CEBFF5CD-ACE2-4F4F-9178-9926F41749EA}": "Executable",
@@ -104,7 +123,9 @@ class Key:
         else:
             self.name = raw_name.decode("utf-16-le", errors="replace")
 
-    def _list_offsets(self, offset):
+    def _list_offsets(self, offset, depth=0):
+        if depth > MAX_DEPTH:
+            raise RegistryParseError(f"{self.hive.source}: subkey lists are nested too deeply")
         cell = self.hive.cell(offset)
         kind, count = cell[:2], _u16(cell, 2)
         if kind in (b"lf", b"lh"):  # offset + 4-byte hint or hash
@@ -114,7 +135,7 @@ class Key:
         if kind == b"ri":  # index of other lists, used by very large keys
             offsets = []
             for i in range(count):
-                offsets.extend(self._list_offsets(_u32(cell, 4 + i * 4)))
+                offsets.extend(self._list_offsets(_u32(cell, 4 + i * 4), depth + 1))
             return offsets
         raise RegistryParseError(f"{self.hive.source}: unknown subkey list type {kind!r}")
 
@@ -270,22 +291,166 @@ def recentdocs(hive):
     return entries
 
 
-def parse_registry(path):
-    """Parse an NTUSER.DAT hive (or a `reg save` copy) for user activity."""
+def runmru(hive):
+    """Commands from the Run box, most recent first.
+
+    Values are named a, b, c... and MRUList spells out their order. As with
+    RecentDocs, the key's last-written time belongs to the newest entry only.
+    """
+    key = hive.root.find(RUNMRU_PATH)
+    if key is None:
+        return []
+    values = {v.name: v for v in key.values()}
+    order = _utf16_prefix(values["MRUList"].data) if "MRUList" in values else ""
+    entries = []
+    for position, letter in enumerate(order):
+        if letter not in values:
+            continue
+        command = _utf16_prefix(values[letter].data)
+        entries.append({
+            "entry": command[:-2] if command.endswith("\\1") else command,
+            "mru_position": position,
+            "last_used": key.last_written if position == 0 else None,
+        })
+    return entries
+
+
+def typedpaths(hive):
+    """Paths typed into the Explorer address bar. url1 is the most recent."""
+    key = hive.root.find(TYPEDPATHS_PATH)
+    if key is None:
+        return []
+    numbered = [(int(v.name[3:]), v) for v in key.values()
+                if v.name.lower().startswith("url") and v.name[3:].isdigit()]
+    return [{
+        "entry": _utf16_prefix(value.data),
+        "mru_position": number - 1,
+        "last_used": key.last_written if number == 1 else None,
+    } for number, value in sorted(numbered, key=lambda pair: pair[0])]
+
+
+def _walk_bags(key, parents, entries, depth=0):
+    """Follow BagMRU, where value N describes the folder stored in subkey N."""
+    if depth > MAX_DEPTH:
+        return
+    values = {v.name: v for v in key.values()}
+    subkeys = {k.name: k for k in key.subkeys()}
+    positions = {index: position for position, index in enumerate(_mru_order(key))}
+    for name in sorted((n for n in values if n.isdigit()), key=int):
+        items = shellitems.parse_item_list(values[name].data)
+        if not items:
+            continue
+        path = parents + [item["name"] for item in items]
+        position = positions.get(int(name))
+        folder = items[-1]
+        entries.append({
+            "entry": shellitems.join_path(path),
+            "type": folder["type"],
+            "mru_position": position,
+            "last_interacted": key.last_written if position == 0 else None,
+            "folder_created": folder.get("created"),
+            "folder_modified": folder.get("modified"),
+            "folder_accessed": folder.get("accessed"),
+            "mft_entry": folder.get("mft_entry"),
+        })
+        if name in subkeys:
+            _walk_bags(subkeys[name], path, entries, depth + 1)
+
+
+def shellbags(hive):
+    """List every folder recorded in ShellBags."""
+    entries = []
+    for path in BAGMRU_PATHS:
+        root = hive.root.find(path)
+        if root is not None:
+            _walk_bags(root, [], entries)
+    return entries
+
+
+def _device_date(device, number):
+    """Read one connection time, stored under Properties\\{guid}\\00XX."""
+    dates = device.find(f"Properties\\{USB_DATES_GUID}")
+    if dates is None:
+        return None
+    for width in (4, 8):  # Windows 8 and later, then Windows 7
+        key = dates.subkey(f"{number:0{width}X}")
+        if key is None:
+            continue
+        nested = key.subkey("00000000")  # Windows 7 adds one more level
+        for candidate in (key.value("(default)"), nested and nested.value("Data")):
+            if candidate and len(candidate.data) >= 8:
+                return filetime_to_iso(_u64(candidate.data, 0))
+    return None
+
+
+def usb_devices(hive):
+    """List USB storage devices from a SYSTEM hive."""
+    select = hive.root.subkey("Select")
+    current = select.value("Current") if select else None
+    if current is None or len(current.data) < 4:
+        return []
+    usbstor = hive.root.find(f"ControlSet{_u32(current.data, 0):03d}\\Enum\\USBSTOR")
+    if usbstor is None:
+        return []
+    entries = []
+    for product in usbstor.subkeys():
+        for device in product.subkeys():
+            name = device.value("FriendlyName")
+            # Windows makes up an ID with & as its second character when the
+            # device has no serial number of its own
+            invented = device.name[1:2] == "&"
+            entry = {
+                "device": product.name,
+                "friendly_name": _utf16_prefix(name.data) if name else product.name,
+                "serial": device.name if invented else device.name.rsplit("&", 1)[0],
+                "serial_is_unique": not invented,
+            }
+            for label, number in USB_DATES.items():
+                entry[label] = _device_date(device, number)
+            entries.append(entry)
+    return entries
+
+
+EXTRACTORS = {
+    "userassist": userassist, "recentdocs": recentdocs, "runmru": runmru,
+    "typedpaths": typedpaths, "shellbags": shellbags, "usb": usb_devices,
+}
+
+
+def _load(path, use_logs):
+    """Read a hive, replaying its transaction logs if it needs them."""
     data = Path(path).read_bytes()
+    hive = Hive(data, str(path))
+    if not hive.dirty:
+        return hive, 0
+    logs = [p.read_bytes() for p in hivelog.find_logs(path)] if use_logs else []
+    data, applied, gap = hivelog.replay(data, logs)
+    if applied:
+        note = " (some earlier entries are missing from the logs)" if gap else ""
+        print(f"[*] {path}: applied {applied} transaction log entries{note}", file=sys.stderr)
+        dirty, hive = hive.dirty, Hive(data, str(path))
+        hive.dirty = dirty
+    else:
+        print(f"[!] {path}: hive is dirty; recent changes may only be in its "
+              ".LOG1/.LOG2 transaction logs, which were not found or not usable",
+              file=sys.stderr)
+    return hive, applied
+
+
+def parse_registry(path, use_logs=True):
+    """Parse an NTUSER.DAT, UsrClass.dat or SYSTEM hive."""
     try:
-        hive = Hive(data, str(path))
-        result = {
-            "source_file": str(path),
-            "dirty": hive.dirty,
-            "userassist": userassist(hive),
-            "recentdocs": recentdocs(hive),
-        }
+        hive, applied = _load(path, use_logs)
+        result = {"source_file": str(path), "dirty": hive.dirty, "log_entries_applied": applied}
+        for name, extract in EXTRACTORS.items():
+            try:
+                result[name] = extract(hive)
+            except (struct.error, RegistryParseError) as exc:
+                # One damaged key should not hide everything else in the hive
+                print(f"[!] {path}: could not read {name} ({exc})", file=sys.stderr)
+                result[name] = []
     except struct.error as exc:
         raise RegistryParseError(f"{path}: truncated or malformed ({exc})") from exc
-    if hive.dirty:
-        print(f"[!] {path}: hive is dirty; recent changes may only be in its "
-              ".LOG1/.LOG2 transaction logs, which are not replayed", file=sys.stderr)
     return result
 
 
@@ -294,43 +459,59 @@ ROW_FIELDS = ["source_file", "artifact", "key", "entry", "run_count", "focus_cou
 
 
 def summary_rows(parsed):
-    """One flat row per UserAssist or RecentDocs entry."""
+    """One flat row per entry, whatever artifact it came from."""
     rows = []
+
+    def add(artifact, key, item, timestamp, entry=None):
+        row = dict.fromkeys(ROW_FIELDS)
+        row.update({"source_file": parsed["source_file"], "artifact": artifact, "key": key,
+                    "entry": entry or item["entry"], "timestamp": timestamp})
+        for field in ("run_count", "focus_count", "focus_seconds", "mru_position"):
+            row[field] = item.get(field)
+        rows.append(row)
+
     for item in parsed["userassist"]:
-        rows.append({
-            "source_file": parsed["source_file"], "artifact": "UserAssist",
-            "key": item["type"], "entry": item["entry"], "run_count": item["run_count"],
-            "focus_count": item["focus_count"], "focus_seconds": item["focus_seconds"],
-            "mru_position": None, "timestamp": item["last_run"],
-        })
+        add("UserAssist", item["type"], item, item["last_run"])
     for item in parsed["recentdocs"]:
-        rows.append({
-            "source_file": parsed["source_file"], "artifact": "RecentDocs",
-            "key": item["key"], "entry": item["entry"], "run_count": None,
-            "focus_count": None, "focus_seconds": None,
-            "mru_position": item["mru_position"], "timestamp": item["last_opened"],
-        })
+        add("RecentDocs", item["key"], item, item["last_opened"])
+    for item in parsed["runmru"]:
+        add("RunMRU", "RunMRU", item, item["last_used"])
+    for item in parsed["typedpaths"]:
+        add("TypedPaths", "TypedPaths", item, item["last_used"])
+    for item in parsed["shellbags"]:
+        add("ShellBags", item["type"], item, item["last_interacted"])
+    for item in parsed["usb"]:
+        add("USB", item["device"], item, item["last_connected"],
+            entry=f"{item['friendly_name']} (serial {item['serial']})")
     return rows
 
 
 def to_timeline_records(parsed):
-    records = [{
-        "timestamp": item["last_run"],
-        "artifact": "UserAssist",
-        "event": "Program launched via Explorer",
-        "description": f"{item['entry']} (run count {item['run_count']})",
-        "source_file": parsed["source_file"],
-    } for item in parsed["userassist"] if item["last_run"]]
+    records = []
 
+    def add(timestamp, artifact, event, description):
+        if timestamp:
+            records.append({"timestamp": timestamp, "artifact": artifact, "event": event,
+                            "description": description, "source_file": parsed["source_file"]})
+
+    for item in parsed["userassist"]:
+        add(item["last_run"], "UserAssist", "Program launched via Explorer",
+            f"{item['entry']} (run count {item['run_count']})")
     seen = set()  # the same file often heads both RecentDocs and its extension subkey
     for item in parsed["recentdocs"]:
-        if item["last_opened"] and (item["last_opened"], item["entry"]) not in seen:
+        if (item["last_opened"], item["entry"]) not in seen:
             seen.add((item["last_opened"], item["entry"]))
-            records.append({
-                "timestamp": item["last_opened"],
-                "artifact": "RecentDocs",
-                "event": "Recent file or folder opened",
-                "description": f"{item['entry']} ({item['key']})",
-                "source_file": parsed["source_file"],
-            })
+            add(item["last_opened"], "RecentDocs", "Recent file or folder opened",
+                f"{item['entry']} ({item['key']})")
+    for item in parsed["runmru"]:
+        add(item["last_used"], "RunMRU", "Command entered in Run box", item["entry"])
+    for item in parsed["typedpaths"]:
+        add(item["last_used"], "TypedPaths", "Path typed in Explorer", item["entry"])
+    for item in parsed["shellbags"]:
+        add(item["last_interacted"], "ShellBags", "Folder browsed in Explorer", item["entry"])
+    for item in parsed["usb"]:
+        name = f"{item['friendly_name']} (serial {item['serial']})"
+        add(item["first_install"], "USB", "USB device first connected", name)
+        add(item["last_connected"], "USB", "USB device last connected", name)
+        add(item["last_removed"], "USB", "USB device last removed", name)
     return records

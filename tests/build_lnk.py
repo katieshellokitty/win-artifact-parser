@@ -7,6 +7,7 @@ Run directly to regenerate the sample in samples/:
 
 import struct
 import sys
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -25,6 +26,53 @@ def _string(text, unicode):
     return struct.pack("<H", len(text)) + encoded
 
 
+THIS_PC = uuid.UUID("20D04FE0-3AEA-1069-A2D8-08002B30309D")
+DROID_VOLUME = uuid.UUID("8c5d2f1e-6a47-4b0c-9d3e-2f7a1b6c4d58")
+DROID_FILE = uuid.UUID("a1b2c3d4-9f10-11f1-8a2b-02005e10a001")  # version 1: time + MAC
+
+
+def to_fat(dt):
+    return (((dt.year - 1980) << 9 | dt.month << 5 | dt.day)
+            | (dt.hour << 11 | dt.minute << 5 | dt.second // 2) << 16)
+
+
+def shell_item(payload):
+    return struct.pack("<H", len(payload) + 2) + payload
+
+
+def root_item(guid=THIS_PC):
+    return shell_item(b"\x1f\x50" + guid.bytes_le)
+
+
+def volume_item(drive):
+    return shell_item(b"\x2f" + drive.encode("cp1252").ljust(22, b"\x00"))
+
+
+def file_item(name, when, folder=False, mft_entry=0, mft_sequence=0):
+    """A version 9 file entry, as written by Windows 10 and later."""
+    short = name.encode("cp1252")[:12] + b"\x00"
+    short += b"\x00" * (len(short) % 2)
+    stamp = to_fat(when)
+    head = struct.pack("<BBIIH", 0x31 if folder else 0x32, 0, 0, stamp,
+                       0x10 if folder else 0x20) + short
+    long_name = name.encode("utf-16-le") + b"\x00\x00"
+    size = 46 + len(long_name) + 2
+    extension = (struct.pack("<HHIIIHHQQHII", size, 9, 0xBEEF0004, stamp, stamp, 0x2E, 0,
+                             mft_entry | mft_sequence << 48, 0, 0, 0, 0)
+                 + long_name + struct.pack("<H", 2 + len(head)))
+    return shell_item(head + extension)
+
+
+def path_items(path, when, mft_entry=0):
+    drive, *parts = path.split("\\")
+    items = [root_item(), volume_item(drive + "\\")]
+    for index, part in enumerate(parts):
+        last = index == len(parts) - 1
+        items.append(file_item(part, when, folder=not last, mft_entry=mft_entry if last else 0,
+                               mft_sequence=3 if last and mft_entry else 0))
+    return b"".join(items) + b"\x00\x00"
+
+
 def build_lnk(
     local_path="C:\\Users\\student\\Documents\\case_notes.docx",
     created=datetime(2026, 9, 1, 14, 2, 11, tzinfo=timezone.utc),
@@ -38,8 +86,9 @@ def build_lnk(
     working_dir="C:\\Users\\student\\Documents",
     arguments=None,
     unicode=True,
+    mft_entry=48213,
 ):
-    flags = lnk.HAS_LINK_INFO
+    flags = lnk.HAS_LINK_INFO | lnk.HAS_TARGET_ID_LIST
     if unicode:
         flags |= lnk.IS_UNICODE
     if working_dir:
@@ -53,6 +102,9 @@ def build_lnk(
         to_filetime(created), to_filetime(accessed), to_filetime(modified),
         size, 0, 1, 0, 0, 0, 0,
     )
+
+    items = path_items(local_path, modified, mft_entry)
+    id_list = struct.pack("<H", len(items)) + items
 
     label_bytes = label.encode("cp1252") + b"\x00"
     volume_id = struct.pack("<IIII", 16 + len(label_bytes), drive_type, serial, 0x10) + label_bytes
@@ -75,9 +127,9 @@ def build_lnk(
     tracker = b""
     if machine_id:
         tracker = (struct.pack("<IIII", 0x60, lnk.TRACKER_DATA_SIGNATURE, 0x58, 0)
-                   + machine_id.encode("ascii").ljust(16, b"\x00") + b"\x00" * 64)
+                   + machine_id.encode("ascii").ljust(16, b"\x00") + (DROID_VOLUME.bytes_le + DROID_FILE.bytes_le) * 2)
 
-    return header + link_info + strings + tracker + b"\x00\x00\x00\x00"
+    return header + id_list + link_info + strings + tracker + b"\x00\x00\x00\x00"
 
 
 if __name__ == "__main__":
@@ -90,6 +142,6 @@ if __name__ == "__main__":
         modified=datetime(2026, 9, 4, 22, 10, 5, tzinfo=timezone.utc),
         accessed=datetime(2026, 9, 4, 22, 11, 40, tzinfo=timezone.utc),
         size=1183744, serial=0x5E77A001, label="KINGSTON", drive_type=2,
-        working_dir="E:\\tools", arguments="--silent", unicode=False,
+        working_dir="E:\\tools", arguments="--silent", unicode=False, mft_entry=0,
     ))
     print(f"Wrote samples to {out_dir}/")
