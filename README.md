@@ -217,6 +217,8 @@ resources, and every value is escaped because names in evidence are untrusted.
 python -m unittest -v
 ```
 
+All tests pass on Windows 11 (Python 3.14) and Linux (Python 3.13).
+
 Tests run against **synthetic files** built byte by byte by the `tests/build_*.py`
 scripts (including a small regf writer), so the repo contains no evidence from a real machine. Regenerate
 the samples with `python -m tests.build_lnk samples/`,
