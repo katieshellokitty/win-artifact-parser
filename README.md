@@ -8,7 +8,7 @@ format specifications with **no third-party dependencies**.
 |---|---|---|
 | LNK (shortcut) files | ✅ v0.1 | Files a user opened, where they lived, which drive, which machine |
 | Prefetch | ✅ v0.2 | Programs that ran, how often, when, and from which volume |
-| Registry (UserAssist, RecentDocs) | ✅ v0.3 | Programs launched through Explorer, and files and folders recently opened |
+| Registry (UserAssist, RecentDocs) | 🚧 In progress | Programs launched through Explorer, and files and folders recently opened |
 
 ## Why LNK files matter
 
@@ -226,7 +226,7 @@ compare with Registry Explorer or RECmd.
 - [ ] Extract the Droid volume and file IDs from the TrackerDataBlock
 - [x] Prefetch parser
 - [ ] Pure-Python Xpress Huffman decompression, so Windows 10/11 Prefetch parses on any OS
-- [x] Registry parser (UserAssist, RecentDocs)
+- [ ] Registry parser (UserAssist, RecentDocs), in progress
 - [ ] Replay hive transaction logs (.LOG1/.LOG2) for dirty hives
 - [ ] More Registry artifacts: ShellBags, RunMRU, TypedPaths, USB device history
 - [ ] HTML timeline report
